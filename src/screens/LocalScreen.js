@@ -8,6 +8,7 @@ import { HEADER_PADDING_TOP } from '../theme/safearea';
 import { useTheme } from '../theme/useTheme';
 import { usePlayerStore } from '../store/useStore';
 import { savePlaylist, loadPlaylist, toggleFavorite, isFavorited } from '../core/storage';
+import { isSameTrack } from '../core/models/track';
 import { TRACK_LIST_PERF_PROPS } from '../utils/list-perf';
 import TrackItem from '../components/TrackItem';
 import EmptyState from '../components/EmptyState';
@@ -88,7 +89,7 @@ export default function LocalScreen() {
           }
         }
         if (newTracks.length > 0) {
-          const updated = [...localLibrary, ...newTracks];
+          const updated = [...newTracks, ...localLibrary];
           setLocalLibrary(updated);
           await savePlaylist(updated);
           logger.info('LocalScreen', 'handleAddFiles success', { count: newTracks.length });
@@ -151,8 +152,11 @@ export default function LocalScreen() {
     setMenuVisible(true);
   };
 
+  const activePlayingTrack = (currentIndex >= 0 && currentIndex < playlist.length) ? playlist[currentIndex] : null;
   const renderItem = ({ item, index }) => {
-    const isCurrent = queueSource === 'local' && index === currentIndex;
+    const isCurrent = queueSource === 'local' && (
+      activePlayingTrack ? isSameTrack(item, activePlayingTrack) : index === currentIndex
+    );
     const fav = favorites.some(f => f.path === item.path);
     return (
       <TrackItem

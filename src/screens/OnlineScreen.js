@@ -36,7 +36,6 @@ export default function OnlineScreen() {
   const [searchDropdownOpen, setSearchDropdownOpen] = useState(false);
   const [playDropdownOpen, setPlayDropdownOpen] = useState(false);
   const [sourceMgmtVisible, setSourceMgmtVisible] = useState(false);
-  const [customSources, setCustomSources] = useState([]);
   const [importUrl, setImportUrl] = useState('');
   const [importing, setImporting] = useState(false);
   const [menuVisible, setMenuVisible] = useState(false);
@@ -46,24 +45,15 @@ export default function OnlineScreen() {
 
   const {
     searchResultsData, setSearchResults,
-    searchSource, playSource,
+    searchSource, playSource, customSources, refreshCustomSources,
     setSearchSource, setPlaySource,
     setQueue, playOnlineSong, favorites, setFavorites, setToast
   } = usePlayerStore();
 
-  // Load custom sources from registry on mount
+  // Load custom sources from shared Zustand store on mount
   const reloadCustomSources = useCallback(async () => {
-    const entries = await loadRegistry();
-    setCustomSources(entries);
-    // Also sync to settings for backward compat
-    try {
-      const settings = await loadSettings();
-      settings.customSources = entries;
-      await saveSettings(settings);
-    } catch (e) {
-      console.error('[OnlineScreen] Failed to sync customSources:', e);
-    }
-  }, []);
+    await refreshCustomSources();
+  }, [refreshCustomSources]);
 
   React.useEffect(() => {
     reloadCustomSources();

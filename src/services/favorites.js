@@ -97,7 +97,7 @@ export function toggleFavorite(track, favorites) {
   if (idx >= 0) {
     favorites.splice(idx, 1);
   } else {
-    favorites.push({
+    favorites.unshift({
       id: id,
       type: track.type || (track.path && (!track.songId || String(track.songId).startsWith('local_')) ? 'local' : 'online'),
       path: track.path || '',

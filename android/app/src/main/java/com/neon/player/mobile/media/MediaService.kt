@@ -489,8 +489,8 @@ object LogServer {
                 val uri = if (parts.size > 1) parts[1] else "/"
 
                 val verName = try {
-                    context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.00.019"
-                } catch (e: Exception) { "1.00.019" }
+                    context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.00.020"
+                } catch (e: Exception) { "1.00.020" }
 
                 val (statusCode, contentType, bodyBytes) = when {
                     uri.startsWith("/ping") -> {

@@ -1,8 +1,8 @@
 // LX 音源 WebView 沙箱 — HTML 内容
 // 在 WebView 中执行 jsjiami 混淆脚本, 绕过 Hermes 的 new Function 限制
+// 支持按 sourceId 隔离多音源实例，彻底消除音源互踩与只调用 handlers[0] 的缺陷
 // fetch 请求通过 postMessage 代理到 RN 端 (避免 CORS)
 
-// CryptoJS CDN (内联到 WebView 中)
 const CRYPTOJS_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/crypto-js/4.2.0/crypto-js.min.js';
 const CRYPTOJS_CDN_BACKUP = 'https://cdn.bootcdn.net/ajax/libs/crypto-js/4.2.0/crypto-js.min.js';
 
@@ -20,47 +20,17 @@ window.addEventListener('load', function() {
 </script>
 </head><body><script>
 (function() {
-  var _listeners = {};
-  var _inited = false;
+  // 按 sourceId 隔离存储每个音源的 handler 与初始化状态
+  var _sourceHandlers = {};
+  var _sourceInited = {};
   var _fetchCallbacks = {};
   var _fetchCounter = 0;
 
-  // ====== 沙箱环境 ======
   function getCryptoJS() {
     return window.CryptoJS || (typeof require === 'function' ? require('crypto-js') : null);
   }
 
-  var sandbox = {
-    console: {
-      log: function() {},
-      warn: function() {},
-      error: function() {
-        try {
-          var args = Array.prototype.slice.call(arguments).map(function(a) {
-            return typeof a === 'object' ? JSON.stringify(a) : String(a);
-          });
-          window.ReactNativeWebView.postMessage(JSON.stringify({type:'log', level:'error', args: args.join(' ')}));
-        } catch(e) {}
-      },
-      info: function() {}, debug: function() {}, group: function() {}, groupEnd: function() {},
-      time: function() {}, timeEnd: function() {}, dir: function() {},
-    },
-    setTimeout: function(fn, ms) { return setTimeout(fn, Math.min(ms || 0, 5000)); },
-    clearTimeout: clearTimeout,
-    setInterval: function(fn, ms) { return setInterval(fn, ms); },
-    clearInterval: clearInterval,
-    JSON: JSON, Math: Math,
-    parseInt: parseInt, parseFloat: parseFloat, isNaN: isNaN,
-    encodeURIComponent: encodeURIComponent, decodeURIComponent: decodeURIComponent,
-    Object: Object, Array: Array, String: String, Number: Number,
-    Boolean: Boolean, RegExp: RegExp, Error: Error, Promise: Promise,
-    Map: Map, Set: Set, Symbol: Symbol,
-    atob: atob, btoa: btoa,
-    Date: Date,
-  };
-
-  // crypto
-  sandbox.crypto = {
+  var baseCrypto = {
     MD5: function(s) { var C = getCryptoJS(); return C ? C.MD5(s).toString() : s; },
     SHA256: function(s) { var C = getCryptoJS(); return C ? C.SHA256(s).toString() : s; },
     createHash: function(alg) {
@@ -108,7 +78,7 @@ window.addEventListener('load', function() {
     },
   };
 
-  sandbox.Buffer = {
+  var baseBuffer = {
     from: function(data, enc) {
       if (typeof data === 'string') {
         if (enc === 'base64') { try { return atob(data); } catch(e) { return data; } }
@@ -121,9 +91,9 @@ window.addEventListener('load', function() {
     alloc: function(size) { return new Array(size).fill(0); },
   };
 
-  sandbox.require = function(mod) {
-    if (mod === 'crypto') return sandbox.crypto;
-    if (mod === 'crypto-js') return getCryptoJS() || sandbox.crypto;
+  var baseRequire = function(mod) {
+    if (mod === 'crypto') return baseCrypto;
+    if (mod === 'crypto-js') return getCryptoJS() || baseCrypto;
     if (mod === 'events') {
       var EE = function() {};
       EE.prototype.on = function() { return this; };
@@ -139,112 +109,190 @@ window.addEventListener('load', function() {
     return {};
   };
 
-  // lx API
-  sandbox.lx = {
-    EVENT_NAMES: { inited: 'inited', request: 'request', updateAlert: 'updateAlert', error: 'error' },
-    send: function(event, data) {
-      if (event === 'inited') {
-        _inited = true;
-        window.ReactNativeWebView.postMessage(JSON.stringify({type:'inited'}));
-      }
-    },
-    on: function(event, callback) {
-      if (!_listeners[event]) _listeners[event] = [];
-      _listeners[event].push(callback);
-    },
-    request: function(url, options, callback) {
-      var reqId = 'fetch_' + (++_fetchCounter);
-      _fetchCallbacks[reqId] = callback;
-      window.ReactNativeWebView.postMessage(JSON.stringify({type:'log', args: '[LX WV lx.request] ' + (options && options.method || 'GET') + ' ' + url}));
-      window.ReactNativeWebView.postMessage(JSON.stringify({
-        type: 'fetch',
-        reqId: reqId,
-        url: url,
-        method: (options && options.method) || 'GET',
-        headers: (options && options.headers) || {},
-        body: (options && options.body) || null,
-      }));
-    },
-    env: 'mobile',
-    version: '2.10.0',
-    currentScriptInfo: '{}',
-    utils: {
-      buffer: {
-        from: function(d, enc) { return sandbox.Buffer.from(d, enc); },
-        concat: function(list) { return sandbox.Buffer.concat(list); },
-        isBuffer: function(b) { return sandbox.Buffer.isBuffer(b); },
-        bufToString: function(b, enc) { return typeof b === 'string' ? b : String(b); },
-      },
-      crypto: sandbox.crypto,
-      zlib: { deflate: function() { return ''; }, inflate: function() { return ''; } },
-      MD5: sandbox.crypto.MD5,
-      sha256: sandbox.crypto.SHA256,
-      base64: {
-        encode: function(s) { try { return btoa(s); } catch(e) { return ''; } },
-        decode: function(s) { try { return atob(s); } catch(e) { return ''; } },
-      },
-      encryptStr: {
-        aes: function(str, key, iv) {
-          var C = getCryptoJS(); if (!C) return str;
+  function createIsolatedSandbox(sourceId) {
+    var sb = {
+      console: {
+        log: function() {},
+        warn: function() {},
+        error: function() {
           try {
-            var keyWA = typeof key === 'string' ? C.enc.Utf8.parse(key) : key;
-            var ivWA = iv ? (typeof iv === 'string' ? C.enc.Utf8.parse(iv) : iv) : null;
-            return C.AES.encrypt(str, keyWA, { iv: ivWA, mode: C.mode.CBC }).toString();
-          } catch(e) { return ''; }
+            var args = Array.prototype.slice.call(arguments).map(function(a) {
+              return typeof a === 'object' ? JSON.stringify(a) : String(a);
+            });
+            window.ReactNativeWebView.postMessage(JSON.stringify({
+              type: 'log', level: 'error', sourceId: sourceId, args: args.join(' ')
+            }));
+          } catch(e) {}
         },
-        rsa: function() { return ''; },
+        info: function() {}, debug: function() {}, group: function() {}, groupEnd: function() {},
+        time: function() {}, timeEnd: function() {}, dir: function() {},
       },
-    },
-  };
+      setTimeout: function(fn, ms) { return setTimeout(fn, Math.min(ms || 0, 5000)); },
+      clearTimeout: clearTimeout,
+      setInterval: function(fn, ms) { return setInterval(fn, ms); },
+      clearInterval: clearInterval,
+      JSON: JSON, Math: Math,
+      parseInt: parseInt, parseFloat: parseFloat, isNaN: isNaN,
+      encodeURIComponent: encodeURIComponent, decodeURIComponent: decodeURIComponent,
+      Object: Object, Array: Array, String: String, Number: Number,
+      Boolean: Boolean, RegExp: RegExp, Error: Error, Promise: Promise,
+      Map: Map, Set: Set, Symbol: Symbol,
+      atob: atob, btoa: btoa,
+      Date: Date,
+      crypto: baseCrypto,
+      Buffer: baseBuffer,
+      require: baseRequire,
+      Event: function() {},
+    };
 
-  sandbox.globalThis = sandbox;
-  sandbox.window = sandbox;
-  sandbox.self = sandbox;
-  sandbox.Event = function() {};
+    sb.lx = {
+      EVENT_NAMES: { inited: 'inited', request: 'request', updateAlert: 'updateAlert', error: 'error' },
+      send: function(event, data) {
+        if (event === 'inited') {
+          _sourceInited[sourceId] = true;
+          window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'inited', sourceId: sourceId }));
+        }
+      },
+      on: function(event, callback) {
+        if (event === 'request' && typeof callback === 'function') {
+          _sourceHandlers[sourceId] = callback;
+        }
+      },
+      request: function(url, options, callback) {
+        if (typeof options === 'function') {
+          callback = options;
+          options = {};
+        }
+        options = options || {};
+        var reqId = 'fetch_' + (++_fetchCounter);
+        _fetchCallbacks[reqId] = callback;
+        window.ReactNativeWebView.postMessage(JSON.stringify({
+          type: 'fetch',
+          reqId: reqId,
+          sourceId: sourceId,
+          url: url,
+          method: options.method || 'GET',
+          headers: options.headers || {},
+          body: options.body !== undefined ? options.body : null,
+          form: options.form !== undefined ? options.form : null,
+          timeout: options.timeout || 10000,
+        }));
+        return function cancel() {
+          delete _fetchCallbacks[reqId];
+        };
+      },
+      env: 'mobile',
+      version: '2.10.0',
+      currentScriptInfo: {
+        name: sourceId,
+        description: '',
+        version: '1.0.0',
+        author: '',
+        homepage: '',
+        rawScript: '',
+      },
+      utils: {
+        buffer: {
+          from: function(d, enc) { return baseBuffer.from(d, enc); },
+          concat: function(list) { return baseBuffer.concat(list); },
+          isBuffer: function(b) { return baseBuffer.isBuffer(b); },
+          bufToString: function(b, enc) { return typeof b === 'string' ? b : String(b); },
+        },
+        crypto: baseCrypto,
+        zlib: { deflate: function() { return ''; }, inflate: function() { return ''; } },
+        MD5: baseCrypto.MD5,
+        sha256: baseCrypto.SHA256,
+        base64: {
+          encode: function(s) { try { return btoa(s); } catch(e) { return ''; } },
+          decode: function(s) { try { return atob(s); } catch(e) { return ''; } },
+        },
+        encryptStr: {
+          aes: function(str, key, iv) {
+            var C = getCryptoJS(); if (!C) return str;
+            try {
+              var keyWA = typeof key === 'string' ? C.enc.Utf8.parse(key) : key;
+              var ivWA = iv ? (typeof iv === 'string' ? C.enc.Utf8.parse(iv) : iv) : null;
+              return C.AES.encrypt(str, keyWA, { iv: ivWA, mode: C.mode.CBC }).toString();
+            } catch(e) { return ''; }
+          },
+          rsa: function() { return ''; },
+        },
+      },
+    };
 
-  // ====== 执行音源脚本 ======
-  window._lxExec = function(code) {
+    sb.globalThis = sb;
+    sb.window = sb;
+    sb.self = sb;
+    return sb;
+  }
+
+  // ====== 按 sourceId 隔离执行音源脚本 ======
+  window._lxExec = function(sourceId, code) {
     try {
-      var keys = Object.keys(sandbox);
-      var values = keys.map(function(k) { return sandbox[k]; });
+      _sourceHandlers[sourceId] = null;
+      _sourceInited[sourceId] = false;
+      var sb = createIsolatedSandbox(sourceId);
+      var keys = Object.keys(sb);
+      var values = keys.map(function(k) { return sb[k]; });
       var fn = new Function(keys, code);
       fn.apply(null, values);
-      window.ReactNativeWebView.postMessage(JSON.stringify({type:'exec_done', inited: _inited, handlerCount: (_listeners['request']||[]).length}));
+      window.ReactNativeWebView.postMessage(JSON.stringify({
+        type: 'exec_done',
+        sourceId: sourceId,
+        inited: !!_sourceInited[sourceId],
+        hasHandler: !!_sourceHandlers[sourceId],
+      }));
     } catch(e) {
-      window.ReactNativeWebView.postMessage(JSON.stringify({type:'exec_error', error: e.message, stack: e.stack ? String(e.stack).slice(0, 500) : ''}));
+      window.ReactNativeWebView.postMessage(JSON.stringify({
+        type: 'exec_error',
+        sourceId: sourceId,
+        error: e.message || String(e),
+        stack: e.stack ? String(e.stack).slice(0, 400) : '',
+      }));
     }
   };
 
-  // ====== 调用 handler ======
-  window._lxRequest = function(reqId, action, source, infoJson) {
-    var handlers = _listeners['request'] || [];
-    window.ReactNativeWebView.postMessage(JSON.stringify({type:'log', args: '[LX WV handler] called, handlers=' + handlers.length + ' action=' + action + ' source=' + source}));
-    if (handlers.length === 0) {
-      window.ReactNativeWebView.postMessage(JSON.stringify({type:'request_result', reqId: reqId, result: null}));
+  // ====== 按 sourceId 精准路由调用 handler ======
+  window._lxRequest = function(reqId, sourceId, action, source, infoJson) {
+    var handler = _sourceHandlers[sourceId];
+    if (!handler) {
+      window.ReactNativeWebView.postMessage(JSON.stringify({
+        type: 'request_result', reqId: reqId, result: null, error: 'no handler for ' + sourceId
+      }));
       return;
     }
     var info;
     try { info = JSON.parse(infoJson); } catch(e) { info = {}; }
-    var handler = handlers[0];
     try {
-      var handlerResult = handler({source: source, action: action, info: info, requestId: reqId});
-      window.ReactNativeWebView.postMessage(JSON.stringify({type:'log', args: '[LX WV handler] returned type=' + typeof handlerResult + ' isPromise=' + (handlerResult && typeof handlerResult.then === 'function')}));
+      var handlerResult = handler({ source: source, action: action, info: info, requestId: reqId });
       Promise.resolve(handlerResult)
         .then(function(result) {
-          window.ReactNativeWebView.postMessage(JSON.stringify({type:'log', args: '[LX WV handler] resolved: ' + (result === null ? 'null' : typeof result === 'string' ? result.slice(0,100) : JSON.stringify(result).slice(0,100))}));
           var resultStr;
           try { resultStr = JSON.stringify(result); } catch(e) { resultStr = 'null'; }
-          window.ReactNativeWebView.postMessage(JSON.stringify({type:'request_result', reqId: reqId, result: resultStr ? JSON.parse(resultStr) : null}));
+          window.ReactNativeWebView.postMessage(JSON.stringify({
+            type: 'request_result',
+            reqId: reqId,
+            result: resultStr ? JSON.parse(resultStr) : null,
+          }));
         })
         .catch(function(err) {
           var errDetail = err ? (err.message || err.toString() || JSON.stringify(err)) : 'undefined';
-          var errStack = err && err.stack ? String(err.stack).slice(0,300) : 'no stack';
-          window.ReactNativeWebView.postMessage(JSON.stringify({type:'log', args: '[LX WV handler] error: ' + errDetail + ' | stack: ' + errStack}));
-          window.ReactNativeWebView.postMessage(JSON.stringify({type:'request_result', reqId: reqId, result: null, error: errDetail}));
+          window.ReactNativeWebView.postMessage(JSON.stringify({
+            type: 'log', level: 'error', sourceId: sourceId,
+            args: '[LX handler error] ' + source + '/' + action + ': ' + errDetail
+          }));
+          window.ReactNativeWebView.postMessage(JSON.stringify({
+            type: 'request_result', reqId: reqId, result: null, error: errDetail
+          }));
         });
     } catch(e) {
-      window.ReactNativeWebView.postMessage(JSON.stringify({type:'log', args: '[LX WV handler] throw: ' + e.message}));
-      window.ReactNativeWebView.postMessage(JSON.stringify({type:'request_result', reqId: reqId, result: null, error: e.message}));
+      window.ReactNativeWebView.postMessage(JSON.stringify({
+        type: 'log', level: 'error', sourceId: sourceId,
+        args: '[LX handler throw] ' + source + '/' + action + ': ' + (e.message || String(e))
+      }));
+      window.ReactNativeWebView.postMessage(JSON.stringify({
+        type: 'request_result', reqId: reqId, result: null, error: e.message || String(e)
+      }));
     }
   };
 
@@ -255,10 +303,18 @@ window.addEventListener('load', function() {
       delete _fetchCallbacks[reqId];
       try {
         var parsedBody = body;
-        try { parsedBody = JSON.parse(body); } catch(e) {}
-        cb(error, { body: parsedBody, status: status, statusCode: status, headers: headers || {} });
+        if (typeof body === 'string') {
+          try { parsedBody = JSON.parse(body); } catch(e) {}
+        }
+        cb(error ? new Error(error) : null, {
+          body: parsedBody,
+          raw: body,
+          status: status,
+          statusCode: status,
+          headers: headers || {},
+        });
       } catch(e) {
-        cb(e.message, { body: null, status: 500, statusCode: 500, headers: {} });
+        cb(e, { body: null, status: 500, statusCode: 500, headers: {} });
       }
     }
   };

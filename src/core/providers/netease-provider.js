@@ -124,27 +124,130 @@ export async function neteaseToplistDetail(toplistId) {
   return [];
 }
 
+export async function neteasePlaylistTracks(playlistId, limit = 60) {
+  try {
+    const url = `https://music.163.com/api/v6/playlist/detail?id=${playlistId}&n=${limit}`;
+    const result = await fetchJSON(url);
+    if (result.code === 200 && result.playlist && result.playlist.tracks) {
+      return result.playlist.tracks.slice(0, limit).map(song => normalizeTrack({
+        id: song.id,
+        songId: song.id,
+        name: song.name,
+        artist: song.ar ? song.ar.map(a => a.name).join(', ') : '',
+        album: song.al ? song.al.name : '',
+        duration: Math.floor((song.dt || 0) / 1000),
+        fee: song.fee || 0,
+        picUrl: (song.al && song.al.picUrl) ? String(song.al.picUrl).replace(/^http:/, 'https:') + '?param=300y300' : '',
+      }, 'netease'));
+    }
+  } catch (e) {
+    console.error('[NeteaseProvider] Playlist tracks error:', e.message);
+  }
+  return [];
+}
+
+export async function neteaseSimiSongs(songId, limit = 15) {
+  if (!songId || !/^\d+$/.test(String(songId))) return [];
+  try {
+    const url = `https://music.163.com/api/v1/discovery/simiSong?songid=${songId}&limit=${limit}`;
+    const result = await fetchJSON(url);
+    if (result.code === 200 && Array.isArray(result.songs)) {
+      return result.songs.map(song => normalizeTrack({
+        id: song.id,
+        songId: song.id,
+        name: song.name,
+        artist: song.artists ? song.artists.map(a => a.name).join(', ') : '',
+        album: song.album ? song.album.name : '',
+        duration: Math.floor((song.duration || 0) / 1000),
+        fee: song.fee || 0,
+        picUrl: (song.album && song.album.picUrl)
+          ? String(song.album.picUrl).replace(/^http:/, 'https:').split('?')[0] + '?param=300y300'
+          : '',
+      }, 'netease'));
+    }
+  } catch (e) {
+    console.error('[NeteaseProvider] Simi songs error:', e.message);
+  }
+  return [];
+}
+
+export async function neteaseSimiPlaylists(songId, limit = 5) {
+  if (!songId || !/^\d+$/.test(String(songId))) return [];
+  try {
+    const url = `https://music.163.com/api/discovery/simiPlaylist?songid=${songId}&limit=${limit}`;
+    const result = await fetchJSON(url);
+    if (result.code === 200 && Array.isArray(result.playlists)) {
+      return result.playlists.map(p => ({
+        id: p.id,
+        name: p.name || '',
+        trackCount: p.trackCount || 0,
+      }));
+    }
+  } catch (e) {
+    console.error('[NeteaseProvider] Simi playlists error:', e.message);
+  }
+  return [];
+}
+
+export async function neteasePersonalizedNewsongs(limit = 30) {
+  try {
+    const url = `https://music.163.com/api/personalized/newsong?limit=${limit}`;
+    const result = await fetchJSON(url);
+    if (result.code === 200 && Array.isArray(result.result)) {
+      return result.result.map(item => {
+        const song = item.song || item;
+        const pic = item.picUrl || (song.album && song.album.picUrl) || '';
+        return normalizeTrack({
+          id: song.id || item.id,
+          songId: song.id || item.id,
+          name: song.name || item.name,
+          artist: song.artists ? song.artists.map(a => a.name).join(', ') : '',
+          album: song.album ? song.album.name : '',
+          duration: Math.floor((song.duration || 0) / 1000),
+          fee: song.fee || 0,
+          picUrl: pic ? String(pic).replace(/^http:/, 'https:').split('?')[0] + '?param=300y300' : '',
+        }, 'netease');
+      });
+    }
+  } catch (e) {
+    console.error('[NeteaseProvider] Personalized newsongs error:', e.message);
+  }
+  return [];
+}
+
+export async function neteaseHighQualityPlaylists(limit = 12) {
+  try {
+    const url = `https://music.163.com/api/playlist/highquality/list?cat=%E5%85%A8%E9%83%A8&limit=${limit}`;
+    const result = await fetchJSON(url);
+    if (result.code === 200 && Array.isArray(result.playlists)) {
+      return result.playlists.map(p => ({
+        id: p.id,
+        name: p.name || '',
+        trackCount: p.trackCount || 0,
+      }));
+    }
+  } catch (e) {
+    console.error('[NeteaseProvider] High quality playlists error:', e.message);
+  }
+  return [];
+}
+
 export async function neteaseShuffleSongs() {
   try {
     const toplistIds = [3778678, 19723756, 3779629, 2884035];
     const songs = [];
+    const seen = new Set();
     for (const id of toplistIds) {
       try {
-        const url = `https://music.163.com/api/v6/playlist/detail?id=${id}&n=100`;
-        const result = await fetchJSON(url);
-        if (result.code === 200 && result.playlist && result.playlist.tracks) {
-          result.playlist.tracks.slice(0, 15).forEach(song => {
-            songs.push(normalizeTrack({
-              id: song.id,
-              songId: song.id,
-              name: song.name,
-              artist: song.ar ? song.ar.map(a => a.name).join(', ') : '',
-              album: song.al ? song.al.name : '',
-              duration: Math.floor((song.dt || 0) / 1000),
-              fee: song.fee || 0,
-              picUrl: (song.al && song.al.picUrl) ? String(song.al.picUrl).replace(/^http:/, 'https:') + '?param=300y300' : '',
-            }, 'netease'));
-          });
+        const tracks = await neteasePlaylistTracks(id, 80);
+        // 避开前 15 首烂大街头部热歌，从 15~80 区间抽样
+        const deepTracks = tracks.length > 20 ? tracks.slice(15) : tracks;
+        for (const song of deepTracks) {
+          const key = String(song.songId || song.id);
+          if (!seen.has(key)) {
+            seen.add(key);
+            songs.push(song);
+          }
         }
       } catch {
         // skip failed
@@ -168,5 +271,10 @@ export default {
   neteaseSongPic,
   neteaseToplist,
   neteaseToplistDetail,
+  neteasePlaylistTracks,
+  neteaseSimiSongs,
+  neteaseSimiPlaylists,
+  neteasePersonalizedNewsongs,
+  neteaseHighQualityPlaylists,
   neteaseShuffleSongs,
 };

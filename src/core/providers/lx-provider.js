@@ -5,20 +5,35 @@ import * as DocumentPicker from 'expo-document-picker';
 import crypto from 'crypto-js';
 import { fetchText, withTimeout } from '../http/http-client';
 import { KEYS, kvGetAsync, kvSetAsync, kvRemoveAsync } from '../storage';
-import { isSandboxReady, waitForSandboxReady, getLxMusicUrlWebView } from '../../services/lx-webview-manager';
+import {
+  isSandboxReady,
+  waitForSandboxReady,
+  getLxMusicUrlWebView,
+  getLastLxSourceError,
+  clearLastLxSourceError,
+} from '../../services/lx-webview-manager';
 import logger from '../logger';
 
 // =====================================================================
-// 原生层 LX 音源快速直连通道 (后台 WebView 不可用时的替代方案)
+// 原生层 LX 音源快速直连通道 (内置 5 分钟熔断器 + 单曲失败缓存，避免死接口反复卡顿)
 // =====================================================================
+
+const NATIVE_API_CIRCUIT_BREAKER_MS = 5 * 60 * 1000; // 5 分钟熔断冷却
+const nativeApiTrippedUntil = new Map(); // apiIndex -> timestamp
+const nativeLxFailedSongCache = new Map(); // cacheKey -> timestamp (30s 内同曲不重复请求)
 
 export async function nativeLxMusicUrl(songId, platform = 'netease', quality = 'standard') {
   if (platform !== 'netease') {
     return null;
   }
+  const failKey = `${platform}_${songId}`;
+  const lastFailAt = nativeLxFailedSongCache.get(failKey);
+  if (lastFailAt && (Date.now() - lastFailAt) < 30000) {
+    return null;
+  }
+
   const _t0 = Date.now();
   const _log = (label) => logger.info('LxProvider:nativeLx', `+${Date.now() - _t0}ms ${label}`);
-  _log(`start songId=${songId} platform=${platform} quality=${quality}`);
   const src = 'netease';
   const brMap = { low: 128, standard: 320, high: 320, lossless: 320 };
   const br = brMap[quality] || 320;
@@ -27,58 +42,79 @@ export async function nativeLxMusicUrl(songId, platform = 'netease', quality = '
     `https://api.cenguigui.cn/api/netease/music_v1.php?type=json&id=${songId}&level=standard`,
   ];
 
+  const now = Date.now();
+  const activeIndices = [];
   for (let i = 0; i < apis.length; i++) {
-    const apiUrl = apis[i];
-    const maxAttempts = i === 0 ? 2 : 1;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      try {
-        const attemptLabel = maxAttempts > 1 ? ` (attempt ${attempt}/${maxAttempts})` : '';
-        _log(`API ${i + 1}/${apis.length}${attemptLabel} start: ${apiUrl.substring(0, 80)}...`);
-        if (!NativeModules.MediaModule || !NativeModules.MediaModule.nativeHttpGet) {
-          _log('nativeHttpGet not available');
-          break;
-        }
-        const headers = JSON.stringify({
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-          'Referer': 'https://music.163.com/',
-        });
-        const responseText = await withTimeout(
-          NativeModules.MediaModule.nativeHttpGet(apiUrl, headers),
-          2500,
-          `nativeLx-api-${i + 1}${attempt > 1 ? '-retry' : ''}`
-        );
-        _log(`API ${i + 1}${attemptLabel} response: ${responseText ? responseText.substring(0, 120) : 'empty'}`);
-        if (!responseText) {
-          if (attempt < maxAttempts) continue;
-          break;
-        }
-
-        let data;
-        try {
-          data = JSON.parse(responseText);
-        } catch {
-          if (attempt < maxAttempts) continue;
-          break;
-        }
-
-        if (data.url && typeof data.url === 'string' && data.url.startsWith('http')) {
-          _log(`API ${i + 1}${attemptLabel} OK: url found`);
-          return data.url;
-        }
-        if (data.data && data.data.url) {
-          _log(`API ${i + 1}${attemptLabel} OK: data.url found`);
-          return data.data.url;
-        }
-        if (data.musicUrl) {
-          _log(`API ${i + 1}${attemptLabel} OK: musicUrl found`);
-          return data.musicUrl;
-        }
-        if (attempt < maxAttempts) continue;
-      } catch (e) {
-        _log(`API ${i + 1} error on attempt ${attempt}: ${e.message}`);
-        if (attempt < maxAttempts) continue;
-      }
+    const trippedUntil = nativeApiTrippedUntil.get(i) || 0;
+    if (now >= trippedUntil) {
+      activeIndices.push(i);
     }
+  }
+  if (activeIndices.length === 0) {
+    _log('all native APIs circuit-broken, skip in 0ms');
+    return null;
+  }
+
+  _log(`start songId=${songId} platform=${platform} quality=${quality} activeApis=${activeIndices.length}`);
+
+  for (const i of activeIndices) {
+    const apiUrl = apis[i];
+    try {
+      _log(`API ${i + 1}/${apis.length} start: ${apiUrl.substring(0, 80)}...`);
+      if (!NativeModules.MediaModule || !NativeModules.MediaModule.nativeHttpGet) {
+        _log('nativeHttpGet not available');
+        break;
+      }
+      const headers = JSON.stringify({
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Referer': 'https://music.163.com/',
+      });
+      const responseText = await withTimeout(
+        NativeModules.MediaModule.nativeHttpGet(apiUrl, headers),
+        2000,
+        `nativeLx-api-${i + 1}`
+      );
+      _log(`API ${i + 1} response: ${responseText ? responseText.substring(0, 120) : 'empty'}`);
+      if (!responseText) {
+        continue;
+      }
+
+      // 检测到 502/503/504 服务端宕机 HTML 页面，立即熔断 5 分钟
+      if (/<title>\s*50[234]\b/i.test(responseText) || responseText.includes('Service Temporarily Unavailable')) {
+        nativeApiTrippedUntil.set(i, Date.now() + NATIVE_API_CIRCUIT_BREAKER_MS);
+        _log(`API ${i + 1} returned 5xx, circuit breaker tripped for 5min`);
+        continue;
+      }
+
+      let data;
+      try {
+        data = JSON.parse(responseText);
+      } catch {
+        continue;
+      }
+
+      if (data.url && typeof data.url === 'string' && data.url.startsWith('http')) {
+        _log(`API ${i + 1} OK: url found`);
+        return data.url;
+      }
+      if (data.data && data.data.url) {
+        _log(`API ${i + 1} OK: data.url found`);
+        return data.data.url;
+      }
+      if (data.musicUrl) {
+        _log(`API ${i + 1} OK: musicUrl found`);
+        return data.musicUrl;
+      }
+    } catch (e) {
+      _log(`API ${i + 1} error: ${e.message} -> circuit breaker tripped for 5min`);
+      nativeApiTrippedUntil.set(i, Date.now() + NATIVE_API_CIRCUIT_BREAKER_MS);
+    }
+  }
+
+  nativeLxFailedSongCache.set(failKey, Date.now());
+  if (nativeLxFailedSongCache.size > 100) {
+    const firstKey = nativeLxFailedSongCache.keys().next().value;
+    if (firstKey) nativeLxFailedSongCache.delete(firstKey);
   }
   _log('all APIs exhausted, return null');
   return null;
@@ -358,26 +394,41 @@ function raceFirstValidUrl(promiseFactories) {
   });
 }
 
-export async function resolveLxPlayUrl(sourceId, songId, platform = 'netease', song = null, quality = 'standard', getOfficialUrl = null) {
+export async function resolveLxPlayUrl(sourceId, songId, platform = 'netease', song = null, quality = 'standard', getOfficialUrl = null, options = {}) {
   const _t0 = Date.now();
   const _log = (label) => logger.info('LxProvider:resolveLxPlayUrl', `+${Date.now() - _t0}ms ${label}`);
+  const skipNativeLx = !!options.skipNativeLx;
+  const sandboxTimeoutMs = options.sandboxTimeoutMs || 3000;
   try {
     let url = null;
 
     // 策略 1：网易云原生 API 与 WebView 沙箱智能并发竞速
     if (platform === 'netease') {
       if (isSandboxReady()) {
-        _log('LX: netease detected, race nativeLxMusicUrl and WebView sandbox concurrently');
-        url = await raceFirstValidUrl([
-          () => nativeLxMusicUrl(songId, platform, quality),
-          () => withTimeout(
-            getLxMusicUrlWebView(sourceId, songId, '128k', platform, song),
-            4000,
-            'WebViewSandbox'
-          ),
-        ]);
-        _log(`LX: netease race result: ${url ? 'has url' : 'null'}`);
-      } else {
+        if (skipNativeLx) {
+          _log('LX: netease sandbox-only (skipNativeLx)');
+          try {
+            url = await withTimeout(
+              getLxMusicUrlWebView(sourceId, songId, '128k', platform, song),
+              sandboxTimeoutMs,
+              'WebViewSandbox'
+            );
+          } catch (we) {
+            _log(`LX: sandbox failed/timeout: ${we.message}`);
+          }
+        } else {
+          _log('LX: netease detected, race nativeLxMusicUrl and WebView sandbox concurrently');
+          url = await raceFirstValidUrl([
+            () => nativeLxMusicUrl(songId, platform, quality),
+            () => withTimeout(
+              getLxMusicUrlWebView(sourceId, songId, '128k', platform, song),
+              sandboxTimeoutMs,
+              'WebViewSandbox'
+            ),
+          ]);
+          _log(`LX: netease race result: ${url ? 'has url' : 'null'}`);
+        }
+      } else if (!skipNativeLx) {
         _log('LX: netease detected, sandbox not ready, try nativeLxMusicUrl');
         url = await nativeLxMusicUrl(songId, platform, quality);
         _log(`LX: nativeLxMusicUrl done: ${url ? 'has url' : 'null'}`);
@@ -390,7 +441,7 @@ export async function resolveLxPlayUrl(sourceId, songId, platform = 'netease', s
       try {
         url = await withTimeout(
           getLxMusicUrlWebView(sourceId, songId, '128k', platform, song),
-          4000,
+          sandboxTimeoutMs,
           'WebViewSandbox'
         );
         _log(`LX: getLxMusicUrlWebView done: ${url ? 'has url' : 'null'}`);
@@ -399,11 +450,9 @@ export async function resolveLxPlayUrl(sourceId, songId, platform = 'netease', s
       }
     }
 
-    // 策略 3：若仍未获得 URL，且尚未尝试原生层（如其他平台），快速尝试原生层 HTTP (nativeLxMusicUrl)
-    if ((!url || typeof url !== 'string' || !url.startsWith('http')) && platform !== 'netease') {
-      _log('LX: try nativeLxMusicUrl (fallback)');
+    // 策略 3：若仍未获得 URL，且尚未尝试原生层（仅网易云有效，非网易云跳过）
+    if ((!url || typeof url !== 'string' || !url.startsWith('http')) && !skipNativeLx && platform === 'netease' && !isSandboxReady()) {
       url = await nativeLxMusicUrl(songId, platform, quality);
-      _log(`LX: nativeLxMusicUrl done: ${url ? 'has url' : 'null'}`);
     }
 
     // 策略 4：若仍未获得 URL，且沙箱尚未就绪（如应用刚启动），等待沙箱启动完成兜底
@@ -439,9 +488,110 @@ export async function resolveLxPlayUrl(sourceId, songId, platform = 'netease', s
   }
 }
 
+function formatConnectivityError(rawErr, anyTimeout) {
+  const msg = String(rawErr || '').trim();
+  if (msg.includes('停用') || msg.includes('更新')) return '已停用，请更新音源';
+  if (msg.includes('Bind must be called') || msg.includes('not a function') || msg.includes('SyntaxError')) return '脚本不兼容';
+  if (msg && msg !== 'Error' && msg.length <= 24) return msg;
+  return anyTimeout ? '请求超时' : '全部平台不可用';
+}
+
+export async function testLxSourceConnectivity(sourceId, timeoutMs = 4000) {
+  const t0 = Date.now();
+  clearLastLxSourceError(sourceId);
+  try {
+    if (!isSandboxReady()) {
+      const ready = await waitForSandboxReady(3000);
+      if (!ready) {
+        return { ok: false, latencyMs: Date.now() - t0, reason: '沙箱未就绪', platforms: [] };
+      }
+    }
+
+    const probes = [
+      {
+        platform: 'netease',
+        label: '网易',
+        songId: '1901371647',
+        song: { id: '1901371647', songId: '1901371647', name: '孤勇者', artist: '陈奕迅', album: '孤勇者', duration: 256, _platform: 'netease' },
+      },
+      {
+        platform: 'kuwo',
+        label: '酷我',
+        songId: '433978525',
+        song: { id: '433978525', songId: '433978525', name: '旅客', artist: '周深', album: '旅客', duration: 240, _platform: 'kuwo' },
+      },
+      {
+        platform: 'kugou',
+        label: '酷狗',
+        songId: '983AE12A8168425886405F5A921F99A3|107790041',
+        song: { id: '983AE12A8168425886405F5A921F99A3|107790041', songId: '983AE12A8168425886405F5A921F99A3|107790041', name: '旅客', artist: '周深', album: '旅客', duration: 240, _platform: 'kugou' },
+      },
+      {
+        platform: 'tencent',
+        label: 'QQ',
+        songId: '002cMJ7E2keoIE',
+        song: { id: '002cMJ7E2keoIE', songId: '002cMJ7E2keoIE', name: '旅客', artist: '周深', album: '旅客', duration: 240, _platform: 'tencent' },
+      },
+    ];
+
+    let anyTimeout = false;
+    const probeResults = await Promise.all(
+      probes.map(async (p) => {
+        const pt0 = Date.now();
+        try {
+          const url = await withTimeout(
+            getLxMusicUrlWebView(sourceId, p.songId, '128k', p.platform, p.song),
+            timeoutMs,
+            `probe-${p.platform}`
+          );
+          if (url && typeof url === 'string' && url.startsWith('http')) {
+            return { platform: p.platform, label: p.label, ok: true, latencyMs: Date.now() - pt0 };
+          }
+          return { platform: p.platform, label: p.label, ok: false, latencyMs: Date.now() - pt0 };
+        } catch (e) {
+          if (e && e.message && e.message.toLowerCase().includes('timeout')) {
+            anyTimeout = true;
+          }
+          return { platform: p.platform, label: p.label, ok: false, latencyMs: Date.now() - pt0 };
+        }
+      })
+    );
+
+    const okPlatforms = probeResults.filter(r => r.ok);
+    if (okPlatforms.length > 0) {
+      const fastest = Math.min(...okPlatforms.map(r => r.latencyMs));
+      return {
+        ok: true,
+        latencyMs: fastest,
+        reason: '可用',
+        platforms: okPlatforms,
+      };
+    }
+
+    const lastErr = getLastLxSourceError(sourceId);
+    return {
+      ok: false,
+      latencyMs: Date.now() - t0,
+      reason: formatConnectivityError(lastErr, anyTimeout),
+      platforms: [],
+    };
+  } catch (e) {
+    const latencyMs = Date.now() - t0;
+    const lastErr = getLastLxSourceError(sourceId);
+    const isTimeout = e && e.message && e.message.toLowerCase().includes('timeout');
+    return {
+      ok: false,
+      latencyMs,
+      reason: formatConnectivityError(lastErr, isTimeout),
+      platforms: [],
+    };
+  }
+}
+
 export default {
   nativeLxMusicUrl,
   resolveLxPlayUrl,
+  testLxSourceConnectivity,
   parseMetadata,
   generateSourceId,
   parseLxProtocol,

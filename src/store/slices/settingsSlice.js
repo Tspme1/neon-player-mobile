@@ -4,15 +4,45 @@
 
 import * as PlayerEngine from '../../core/player-engine';
 import { loadSettings, saveSettings } from '../../core/storage';
+import { loadRegistry } from '../../core/providers/lx-provider';
 
 export const createSettingsSlice = (set, get) => ({
   currentSource: 'netease',
   searchSource: 'netease',   // 左轴：搜索来源
   playSource: 'official',    // 右轴：播放音源
+  customSources: [],         // 全局共享的自定义音源注册表（设置页与搜索页实时同步）
   themeMode: 'auto',         // 'light' | 'dark' | 'auto'
   musicQuality: 'standard',  // 'low' | 'standard' | 'high' | 'lossless'
   allowMixWithOthers: false,
   enableCrossPlatformFailover: true,
+
+  refreshCustomSources: async () => {
+    try {
+      const entries = await loadRegistry();
+      set({ customSources: entries });
+
+      // 若当前选中的播放音源已被删除或禁用，自动回退到官方API
+      const curPlaySource = get().playSource;
+      if (curPlaySource && curPlaySource.startsWith('lx:')) {
+        const activeId = curPlaySource.slice(3);
+        const stillEnabled = entries.some(e => e && e.id === activeId && e.enabled !== false);
+        if (!stillEnabled) {
+          await get().setPlaySource('official');
+        }
+      }
+
+      try {
+        const settings = await loadSettings();
+        settings.customSources = entries;
+        await saveSettings(settings);
+      } catch {}
+
+      return entries;
+    } catch (e) {
+      console.error('[SettingsSlice] refreshCustomSources error:', e);
+      return get().customSources || [];
+    }
+  },
 
   setCurrentSource: async (source) => {
     set({ currentSource: source });

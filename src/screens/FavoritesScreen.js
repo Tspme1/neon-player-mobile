@@ -9,6 +9,7 @@ import { HEADER_PADDING_TOP } from '../theme/safearea';
 import { useTheme } from '../theme/useTheme';
 import { usePlayerStore } from '../store/useStore';
 import { isFavorited, toggleFavorite } from '../core/storage';
+import { isSameTrack } from '../core/models/track';
 import { TRACK_LIST_PERF_PROPS } from '../utils/list-perf';
 import TrackItem from '../components/TrackItem';
 import EmptyState from '../components/EmptyState';
@@ -23,7 +24,7 @@ export default function FavoritesScreen() {
     favorites, setFavorites, customPlaylists, currentPlaylistId,
     setCurrentPlaylistId, createPlaylist, deletePlaylist, renamePlaylist,
     removeTrackFromPlaylist, openAddToPlaylist, setQueue, playTrack,
-    playOnlineSong, setToast, currentIndex, queueSource, currentSource
+    playOnlineSong, setToast, playlist, currentIndex, queueSource, currentSource
   } = usePlayerStore();
 
   // === 歌单下拉弹窗开关 ===
@@ -148,8 +149,11 @@ export default function FavoritesScreen() {
   };
 
   // === 渲染单首歌曲 ===
+  const activePlayingTrack = (currentIndex >= 0 && currentIndex < playlist.length) ? playlist[currentIndex] : null;
   const renderItem = ({ item, index }) => {
-    const isCurrent = queueSource === (isDefaultFavorites ? 'favorites' : currentPlaylistId) && index === currentIndex;
+    const isCurrent = queueSource === (isDefaultFavorites ? 'favorites' : currentPlaylistId) && (
+      activePlayingTrack ? isSameTrack(item, activePlayingTrack) : index === currentIndex
+    );
     const isFav = isFavorited(item, favorites);
     return (
       <TrackItem

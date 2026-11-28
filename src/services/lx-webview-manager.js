@@ -1,28 +1,40 @@
 // LX 音源 WebView 沙箱管理器
 // 在 React Native 中使用隐藏 WebView 执行混淆音源脚本
-// 解决 Hermes 不支持 new Function() 的问题
-//
+// 按 sourceId 隔离多音源实例：支持多音源常驻、真并发、零互踩
 // 架构:
-//   RN 端: 管理 WebView ref、fetch 代理（优先走原生 OkHttp）、超时控制
-//   WebView: 执行音源脚本、调用 handler
-//   通信: injectJavaScript (RN→WebView) + postMessage (WebView→RN)
+//   RN 端: 管理 WebView ref、fetch 代理（支持 JSON body / form 编码 / 原生 OkHttp 兜底）、超时控制
+//   WebView: 按 sourceId 独立执行音源脚本、精准路由 handler
 
 import { NativeModules } from 'react-native';
-import { SANDBOX_HTML } from './lx-webview-sandbox';
 import { loadRegistry, readSourceCode } from '../core/providers/lx-provider';
 import { patchAntiDebug } from './anti-debug-patch';
-import CryptoJS from 'crypto-js';
+import logger from '../core/logger';
 
-// ====== 单例状态 ======
+// ====== 单例与多音源隔离状态 ======
 let _webViewRef = null;
 let _ready = false;
-let _inited = false;
-let _currentSourceId = null;
 
-let _initResolve = null;
-let _fetchCallbacks = {};
-let _requestCallbacks = {};
+const _initedSources = new Set();     // 已初始化完成的 sourceId 集合
+const _initPromises = new Map();      // sourceId -> 正在进行中的 Promise<boolean>
+const _initResolvers = new Map();     // sourceId -> resolve 函数
+const _lastSourceErrors = new Map();  // sourceId -> 最近一次错误消息（供连通性检测透出真实原因）
+const _requestCallbacks = {};         // reqId -> resolve 函数
 let _callbackId = 0;
+
+export function getLastLxSourceError(sourceId) {
+  return _lastSourceErrors.get(sourceId) || '';
+}
+
+export function clearLastLxSourceError(sourceId) {
+  _lastSourceErrors.delete(sourceId);
+}
+
+// 安全序列化为可注入 WebView 的 JS 字面量（避免 \u2028/\u2029 与引号转义破坏脚本）
+function safeJsLiteral(val) {
+  return JSON.stringify(val ?? null)
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
 
 // ====== 注入 CryptoJS 到 WebView (CDN 失败时的备用方案) ======
 function _injectCryptoJS() {
@@ -48,6 +60,7 @@ function _injectCryptoJS() {
         lib: { WordArray: { create: function(words, sigBytes) { return { words: words || [], sigBytes: sigBytes || 0 }; } } },
       };
     }
+    true;
   `;
   _webViewRef.injectJavaScript(script);
 }
@@ -73,21 +86,37 @@ export function waitForSandboxReady(timeoutMs = 8000) {
         clearInterval(check);
         resolve(false);
       }
-    }, 200);
+    }, 150);
   });
 }
 
-export function isSandboxInited() {
-  return _inited;
+export function isSandboxInited(sourceId) {
+  return sourceId ? _initedSources.has(sourceId) : _initedSources.size > 0;
 }
 
-// ====== 重置状态 ======
-export function resetSandbox() {
-  _inited = false;
-  _currentSourceId = null;
-  _initResolve = null;
-  _fetchCallbacks = {};
-  _requestCallbacks = {};
+// ====== 重置状态（可按单个 sourceId 失效，用于音源更新后热重载） ======
+export function resetSandbox(sourceId = null) {
+  if (sourceId) {
+    _initedSources.delete(sourceId);
+    _initPromises.delete(sourceId);
+    _initResolvers.delete(sourceId);
+    return;
+  }
+  _initedSources.clear();
+  _initPromises.clear();
+  _initResolvers.clear();
+}
+
+function _finishSourceInit(sourceId, ok) {
+  if (ok) {
+    _initedSources.add(sourceId);
+  }
+  const resolver = _initResolvers.get(sourceId);
+  if (resolver) {
+    _initResolvers.delete(sourceId);
+    resolver(ok);
+  }
+  _initPromises.delete(sourceId);
 }
 
 // ====== 处理来自 WebView 的消息 ======
@@ -105,28 +134,39 @@ export function handleWebViewMessage(event) {
       break;
 
     case 'inited':
-      _inited = true;
-      if (_initResolve) {
-        _initResolve(true);
-        _initResolve = null;
+      if (data.sourceId) {
+        _finishSourceInit(data.sourceId, true);
       }
       break;
 
     case 'exec_done':
-      if (!_inited && _initResolve) {
-        setTimeout(() => {
-          if (_initResolve) {
-            _initResolve(_inited);
-            _initResolve = null;
+      if (data.sourceId) {
+        if (data.inited || data.hasHandler) {
+          // 部分脚本同步注册完 request handler 后异步或延迟 send('inited')，若已有 handler 即可立即就绪
+          if (data.inited) {
+            _finishSourceInit(data.sourceId, true);
+          } else {
+            setTimeout(() => {
+              if (_initResolvers.has(data.sourceId)) {
+                _finishSourceInit(data.sourceId, true);
+              }
+            }, 300);
           }
-        }, 2000);
+        } else {
+          setTimeout(() => {
+            if (_initResolvers.has(data.sourceId)) {
+              _finishSourceInit(data.sourceId, _initedSources.has(data.sourceId));
+            }
+          }, 1500);
+        }
       }
       break;
 
     case 'exec_error':
-      if (_initResolve) {
-        _initResolve(false);
-        _initResolve = null;
+      logger.warn('LxSandbox', `exec_error [${data.sourceId}]: ${data.error}`);
+      if (data.sourceId) {
+        _lastSourceErrors.set(data.sourceId, data.error || '脚本执行异常');
+        _finishSourceInit(data.sourceId, false);
       }
       break;
 
@@ -136,6 +176,9 @@ export function handleWebViewMessage(event) {
 
     case 'request_result': {
       const cb = _requestCallbacks[data.reqId];
+      if (data.error && data.sourceId) {
+        _lastSourceErrors.set(data.sourceId, data.error);
+      }
       if (cb) {
         cb(data.result);
         delete _requestCallbacks[data.reqId];
@@ -148,111 +191,140 @@ export function handleWebViewMessage(event) {
       break;
 
     case 'log':
+      if (data.level === 'error') {
+        logger.warn('LxSandbox', `[${data.sourceId || 'wv'}] ${data.args}`);
+        if (data.sourceId && data.args) {
+          const match = String(data.args).match(/:\s*(.+)$/);
+          if (match && match[1] && match[1] !== 'Error') {
+            _lastSourceErrors.set(data.sourceId, match[1].trim());
+          }
+        }
+      }
       break;
   }
 }
 
-// ====== 处理 WebView 发来的 fetch 请求 ======
+// ====== 处理 WebView 发来的 lx.request 网络代理（完整兼容 body 对象 & form 编码） ======
 async function _handleFetchRequest(data) {
-  const { reqId, url, method, headers, body } = data;
+  const { reqId, url, method, headers, body, form } = data;
+  const upperMethod = (method || 'GET').toUpperCase();
   const mergedHeaders = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-    ...headers,
+    ...(headers || {}),
   };
+
+  let requestBody = undefined;
+  if (upperMethod !== 'GET' && upperMethod !== 'HEAD') {
+    if (form && typeof form === 'object') {
+      const pairs = Object.entries(form).map(
+        ([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v == null ? '' : String(v))}`
+      );
+      requestBody = pairs.join('&');
+      if (!Object.keys(mergedHeaders).some(k => k.toLowerCase() === 'content-type')) {
+        mergedHeaders['Content-Type'] = 'application/x-www-form-urlencoded';
+      }
+    } else if (body !== null && body !== undefined) {
+      if (typeof body === 'object') {
+        requestBody = JSON.stringify(body);
+        if (!Object.keys(mergedHeaders).some(k => k.toLowerCase() === 'content-type')) {
+          mergedHeaders['Content-Type'] = 'application/json';
+        }
+      } else {
+        requestBody = String(body);
+      }
+    }
+  }
+
   try {
     const opts = {
-      method: method || 'GET',
+      method: upperMethod,
       headers: mergedHeaders,
     };
-    if (body) opts.body = body;
+    if (requestBody !== undefined) opts.body = requestBody;
+
     const res = await fetch(url, opts);
     const text = await res.text();
     const status = res.status;
     const resHeaders = {};
     res.headers.forEach((v, k) => { resHeaders[k] = v; });
 
-    const escapedBody = text.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\r?\n/g, '\\n');
-    const headersJson = JSON.stringify(resHeaders);
-    const script = `window._lxFetchResult('${reqId}', null, '${escapedBody}', ${status}, ${headersJson});`;
+    const script = `window._lxFetchResult(${safeJsLiteral(reqId)}, null, ${safeJsLiteral(text)}, ${status}, ${safeJsLiteral(resHeaders)}); true;`;
     _webViewRef?.injectJavaScript(script);
   } catch (err) {
-    // 后台 JS fetch 失败时，回退至原生 OkHttp 兜底
-    const upperMethod = (method || 'GET').toUpperCase();
-    if (upperMethod === 'GET' && !body && NativeModules.MediaModule?.nativeHttpGet) {
+    // 后台 JS fetch 失败时，GET 请求回退至原生 OkHttp 兜底
+    if (upperMethod === 'GET' && !requestBody && NativeModules.MediaModule?.nativeHttpGet) {
       try {
         const text = await NativeModules.MediaModule.nativeHttpGet(url, JSON.stringify(mergedHeaders));
-        const escapedBody = (text || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\r?\n/g, '\\n');
-        const script = `window._lxFetchResult('${reqId}', null, '${escapedBody}', 200, {});`;
+        const script = `window._lxFetchResult(${safeJsLiteral(reqId)}, null, ${safeJsLiteral(text || '')}, 200, {}); true;`;
         _webViewRef?.injectJavaScript(script);
         return;
       } catch {}
     }
-    const errMsg = (err.message || String(err)).replace(/'/g, "\\'");
-    const script = `window._lxFetchResult('${reqId}', '${errMsg}', null, 500, {});`;
+    const errMsg = err?.message || String(err);
+    const script = `window._lxFetchResult(${safeJsLiteral(reqId)}, ${safeJsLiteral(errMsg)}, null, 500, {}); true;`;
     _webViewRef?.injectJavaScript(script);
   }
 }
 
-// ====== 初始化音源脚本 ======
+// ====== 按 sourceId 隔离初始化音源脚本（并发安全，不互踩） ======
 export async function initLxSource(sourceId) {
-  const _t0 = Date.now();
-  const _log = (label) => console.log(`[DBG] +${Date.now() - _t0}ms [initLx] ${label}`);
-  if (_currentSourceId === sourceId && _inited) {
-    _log('already inited, skip');
+  if (!sourceId) return false;
+  if (_initedSources.has(sourceId)) {
     return true;
   }
+  if (_initPromises.has(sourceId)) {
+    return _initPromises.get(sourceId);
+  }
   if (!_webViewRef || !_ready) {
-    _log(`skip: webViewRef=${!!_webViewRef} ready=${_ready}`);
     return false;
   }
-  _log(`start: sourceId=${sourceId}`);
 
-  _inited = false;
-  _currentSourceId = sourceId;
-
-  _log('loading registry');
-  const entries = await loadRegistry();
-  const entry = entries.find(e => e.id === sourceId);
-  if (!entry) { _log('source not found'); throw new Error('音源不存在: ' + sourceId); }
-
-  _log('reading source code');
-  const rawCode = await readSourceCode(sourceId);
-  if (!rawCode) { _log('source code not found'); throw new Error('音源代码未找到: ' + sourceId); }
-  _log(`source code loaded: ${rawCode.length} chars`);
-
-  const jsCode = patchAntiDebug(rawCode);
-  const codeBody = jsCode.replace(/^\/\*[\s\S]*?\*\//, '').trim();
-  _log(`code patched: ${codeBody.length} chars, injecting into WebView`);
-
-  return new Promise((resolve) => {
-    _initResolve = resolve;
-
-    const escapedCode = codeBody
-      .replace(/\\/g, '\\\\')
-      .replace(/'/g, "\\'")
-      .replace(/\r?\n/g, '\\n');
-
-    const script = `window._lxExec('${escapedCode}');`;
-    _webViewRef?.injectJavaScript(script);
-
-    setTimeout(() => {
-      if (_initResolve) {
-        _initResolve(_inited);
-        _initResolve = null;
+  const initPromise = (async () => {
+    try {
+      const entries = await loadRegistry();
+      const entry = entries.find(e => e.id === sourceId);
+      if (!entry) {
+        logger.warn('LxSandbox', `initLxSource: source not found in registry (${sourceId})`);
+        return false;
       }
-    }, 15000);
-  });
+
+      const rawCode = await readSourceCode(sourceId);
+      if (!rawCode) {
+        logger.warn('LxSandbox', `initLxSource: source code missing (${sourceId})`);
+        return false;
+      }
+
+      const jsCode = patchAntiDebug(rawCode);
+      const codeBody = jsCode.replace(/^\/\*[\s\S]*?\*\//, '').trim();
+
+      return await new Promise((resolve) => {
+        _initResolvers.set(sourceId, resolve);
+
+        const script = `window._lxExec(${safeJsLiteral(sourceId)}, ${safeJsLiteral(codeBody)}); true;`;
+        _webViewRef?.injectJavaScript(script);
+
+        setTimeout(() => {
+          if (_initResolvers.has(sourceId)) {
+            _finishSourceInit(sourceId, _initedSources.has(sourceId));
+          }
+        }, 8000);
+      });
+    } catch (e) {
+      logger.warn('LxSandbox', `initLxSource error [${sourceId}]: ${e.message}`);
+      _initPromises.delete(sourceId);
+      _initResolvers.delete(sourceId);
+      return false;
+    }
+  })();
+
+  _initPromises.set(sourceId, initPromise);
+  return initPromise;
 }
 
 // ====== 请求音乐 URL ======
 export async function getLxMusicUrlWebView(sourceId, songId, quality = '128k', platform = 'netease', song = null) {
-  const _t0 = Date.now();
-  const _log = (label) => console.log(`[DBG] +${Date.now() - _t0}ms [webview] ${label}`);
-  _log(`start: sourceId=${sourceId} songId=${songId} quality=${quality} platform=${platform}`);
-  if (_currentSourceId !== sourceId || !_inited) {
-    _log('initLxSource needed');
+  if (!_initedSources.has(sourceId)) {
     const ok = await initLxSource(sourceId);
-    _log(`initLxSource result: ${ok}`);
     if (!ok) return null;
   }
 
@@ -287,23 +359,19 @@ export async function getLxMusicUrlWebView(sourceId, songId, quality = '128k', p
     singer: songArtist,
   };
 
-  const qualities = [quality, '128k', '320k'];
+  // 去重音质列表，避免相同音质重复请求两次
+  const qualities = [...new Set([quality, '128k', '320k'])];
   for (const q of qualities) {
     try {
-      _log(`_requestViaWebView quality=${q} lxSource=${lxSource}`);
-      const url = await _requestViaWebView('musicUrl', musicInfo, lxSource, q);
-      _log(`_requestViaWebView result: ${url ? (typeof url === 'string' ? url.substring(0, 60) : 'object') : 'null'}`);
+      const url = await _requestViaWebView(sourceId, 'musicUrl', musicInfo, lxSource, q);
       if (url && typeof url === 'string' && url.startsWith('http')) {
         return url;
       }
-      if (url && typeof url === 'object' && url.url) {
+      if (url && typeof url === 'object' && url.url && String(url.url).startsWith('http')) {
         return url.url;
       }
-    } catch (e) {
-      _log(`quality=${q} error: ${e.message}`);
-    }
+    } catch {}
   }
-  _log('all qualities exhausted, return null');
   return null;
 }
 
@@ -321,7 +389,7 @@ export async function getLxLyricWebView(sourceId, song, platform = 'netease') {
   if (!song) return null;
   const songId = song.songId || song.id || song.songmid || song.hash || '';
 
-  if (_currentSourceId !== sourceId || !_inited) {
+  if (!_initedSources.has(sourceId)) {
     const ok = await initLxSource(sourceId);
     if (!ok) return null;
   }
@@ -367,7 +435,7 @@ export async function getLxLyricWebView(sourceId, song, platform = 'netease') {
   };
 
   try {
-    const result = await _requestViaWebView('lyric', musicInfo, lxSource);
+    const result = await _requestViaWebView(sourceId, 'lyric', musicInfo, lxSource);
     if (result && typeof result === 'object') {
       const lrc = result.lyric || result.lrc || '';
       const tlyric = result.tlyric || '';
@@ -385,26 +453,22 @@ export async function getLxLyricWebView(sourceId, song, platform = 'netease') {
   return null;
 }
 
-// ====== 通过 WebView 调用 handler ======
-function _requestViaWebView(action, musicInfo, source, quality = '128k') {
+// ====== 通过 WebView 按 sourceId 调用指定音源 handler ======
+function _requestViaWebView(sourceId, action, musicInfo, source, quality = '128k') {
   return new Promise((resolve) => {
     const reqId = `req_${Date.now()}_${_callbackId++}`;
     _requestCallbacks[reqId] = resolve;
-    const _reqStart = Date.now();
-    console.log(`[DBG] [webview] _requestViaWebView: reqId=${reqId} action=${action} source=${source} quality=${quality}`);
 
     const infoJson = JSON.stringify({ musicInfo, type: quality });
-    const escapedInfo = infoJson.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-    const script = `window._lxRequest('${reqId}', '${action}', '${source}', '${escapedInfo}');`;
+    const script = `window._lxRequest(${safeJsLiteral(reqId)}, ${safeJsLiteral(sourceId)}, ${safeJsLiteral(action)}, ${safeJsLiteral(source)}, ${safeJsLiteral(infoJson)}); true;`;
     _webViewRef?.injectJavaScript(script);
 
     setTimeout(() => {
       if (_requestCallbacks[reqId]) {
-        console.log(`[DBG] [webview] _requestViaWebView TIMEOUT: reqId=${reqId} after ${Date.now() - _reqStart}ms`);
         _requestCallbacks[reqId](null);
         delete _requestCallbacks[reqId];
       }
-    }, 15000);
+    }, 10000);
   });
 }
 

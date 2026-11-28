@@ -19,7 +19,10 @@ import {
   HardDriveIcon, RadioIcon, DatabaseIcon, UploadIcon, DownloadIcon,
   FolderIcon, RefreshCwIcon, CheckCircleIcon, CheckIcon, AlertCircleIcon
 } from '../components/icons';
-import { importFromUrl, importFromFile, deleteSource, setSourceEnabled, updateSource, loadRegistry } from '../core/source-manager';
+import {
+  importFromUrl, importFromFile, deleteSource, setSourceEnabled,
+  updateSource, testLxSourceConnectivity
+} from '../core/source-manager';
 import { getCacheSize, clearCache } from '../core/cache-manager';
 import { formatCacheSize } from '../utils/format';
 import { checkForUpdate, shouldShowUpdateDialog, getCurrentVersionName, clearSkippedVersion } from '../core/updater';
@@ -51,19 +54,22 @@ export default function SettingsScreen({ visible, onClose }) {
     setAllowMixWithOthers,
     enableCrossPlatformFailover,
     setEnableCrossPlatformFailover,
-    favorites
+    favorites,
+    customSources,
+    refreshCustomSources,
   } = usePlayerStore();
 
   const [cacheSize, setCacheSize] = useState('0 B (0 个文件)');
   const [logSize, setLogSize] = useState('0 B');
   const [cacheLimit, setCacheLimit] = useState(500);
-  const [customSources, setCustomSources] = useState([]);
   const [sourceMgmtVisible, setSourceMgmtVisible] = useState(false);
   const [importUrl, setImportUrl] = useState('');
   const [importing, setImporting] = useState(false);
   const [appVersion, setAppVersion] = useState('');
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [mediaNotificationOn, setMediaNotificationOn] = useState(true);
+  const [checkingConnectivity, setCheckingConnectivity] = useState(false);
+  const [sourceStatusMap, setSourceStatusMap] = useState({}); // sourceId -> { state: 'testing'|'ok'|'fail', latencyMs?, reason? }
 
   useEffect(() => {
     if (visible) loadSettingsToUI();
@@ -75,9 +81,8 @@ export default function SettingsScreen({ visible, onClose }) {
     try {
       const settings = await loadSettings();
       setCacheLimit(settings.cacheLimitMB || 500);
-      // Load from registry
-      const entries = await loadRegistry();
-      setCustomSources(entries);
+      // Load from shared registry store
+      await refreshCustomSources();
       // 计算实际缓存大小
       const { totalSize, fileCount } = await getCacheSize();
       setCacheSize(`${formatCacheSize(totalSize)} (${fileCount} 个文件)`);
@@ -155,8 +160,34 @@ export default function SettingsScreen({ visible, onClose }) {
 
   const handleToggleCustomSource = async (src) => {
     await setSourceEnabled(src.id, src.enabled === false);
-    const entries = await loadRegistry();
-    setCustomSources(entries);
+    await refreshCustomSources();
+  };
+
+  const handleCheckConnectivity = async () => {
+    if (checkingConnectivity || customSources.length === 0) return;
+    setCheckingConnectivity(true);
+    const initMap = {};
+    customSources.forEach(s => {
+      initMap[s.id] = { state: 'testing', reason: '检测中' };
+    });
+    setSourceStatusMap(initMap);
+
+    let okCount = 0;
+    for (const src of customSources) {
+      const res = await testLxSourceConnectivity(src.id, 4000);
+      if (res.ok) okCount++;
+      setSourceStatusMap(prev => ({
+        ...prev,
+        [src.id]: {
+          state: res.ok ? 'ok' : 'fail',
+          latencyMs: res.latencyMs,
+          reason: res.reason,
+          platforms: res.platforms || [],
+        },
+      }));
+    }
+    setCheckingConnectivity(false);
+    setToast(`连通性检测完成：${okCount}/${customSources.length} 个音源可用`);
   };
 
   const handleDeleteSource = (src) => {
@@ -171,8 +202,7 @@ export default function SettingsScreen({ visible, onClose }) {
           onPress: async () => {
             await deleteSource(src.id);
             setToast('音源已删除');
-            const entries = await loadRegistry();
-            setCustomSources(entries);
+            await refreshCustomSources();
           }
         }
       ]
@@ -184,8 +214,7 @@ export default function SettingsScreen({ visible, onClose }) {
     const result = await updateSource(src.id);
     if (result.success) {
       setToast('音源已更新');
-      const entries = await loadRegistry();
-      setCustomSources(entries);
+      await refreshCustomSources();
     } else {
       setToast(result.error || '更新失败');
     }
@@ -209,8 +238,7 @@ export default function SettingsScreen({ visible, onClose }) {
     if (result.success) {
       setToast(`✅ 音源「${result.entry.name}」导入成功`);
       setImportUrl('');
-      const entries = await loadRegistry();
-      setCustomSources(entries);
+      await refreshCustomSources();
       // 自动切换到新导入的音源作为播放音源
       const newSourceId = 'lx:' + result.entry.id;
       await usePlayerStore.getState().setPlaySource(newSourceId);
@@ -233,8 +261,7 @@ export default function SettingsScreen({ visible, onClose }) {
     }
     if (result.success) {
       setToast(`✅ 音源「${result.entry.name}」导入成功`);
-      const entries = await loadRegistry();
-      setCustomSources(entries);
+      await refreshCustomSources();
       // 自动切换到新导入的音源作为播放音源
       const newSourceId = 'lx:' + result.entry.id;
       await usePlayerStore.getState().setPlaySource(newSourceId);
@@ -680,36 +707,87 @@ export default function SettingsScreen({ visible, onClose }) {
                   从文件导入 (.js)
                 </Text>
               </TouchableOpacity>
-              <Text style={[styles.subLabel, { color: colors.textSecondary, marginTop: 12 }]}>自定义音源</Text>
+              <View style={styles.customSourceHeaderRow}>
+                <Text style={[styles.subLabel, { color: colors.textSecondary, marginBottom: 0 }]}>自定义音源</Text>
+                {customSources.length > 0 && (
+                  <TouchableOpacity
+                    style={[
+                      styles.checkConnBtn,
+                      {
+                        borderColor: colors.accent,
+                        backgroundColor: colors.accent + '14',
+                        opacity: checkingConnectivity ? 0.55 : 1,
+                      }
+                    ]}
+                    onPress={handleCheckConnectivity}
+                    disabled={checkingConnectivity}
+                  >
+                    <RefreshCwIcon width={12} height={12} color={colors.accent} />
+                    <Text style={[styles.checkConnText, { color: colors.accent }]}>
+                      {checkingConnectivity ? '检测中...' : '检测连通性'}
+                    </Text>
+                  </TouchableOpacity>
+                )}
+              </View>
               {customSources.length === 0 ? (
                 <View style={styles.emptyBlock}>
                   <Text style={{ color: colors.textMuted, fontSize: 13 }}>暂无导入音源</Text>
                 </View>
               ) : (
-                customSources.map((src, idx) => (
-                  <View key={src.id || idx} style={[styles.sourceRow, { borderColor: colors.border, backgroundColor: colors.bgTertiary }]}>
-                    <CheckCircleIcon width={16} height={16} color={src.enabled !== false ? '#1abc9c' : colors.textMuted} />
-                    <View style={styles.sourceInfo}>
-                      <Text style={[styles.sourceName, { color: colors.textPrimary }]}>{src.name}</Text>
-                      <Text style={[styles.sourceDesc, { color: colors.textMuted }]}>{src.description || src.author || ''}</Text>
-                    </View>
-                    <View style={styles.sourceActions}>
-                      <TouchableOpacity onPress={() => handleToggleCustomSource(src)}>
-                        <Text style={[styles.sourceAction, { color: src.enabled !== false ? colors.textMuted : colors.accent }]}>
-                          {src.enabled !== false ? '禁用' : '启用'}
-                        </Text>
-                      </TouchableOpacity>
-                      {src.origin_url ? (
-                        <TouchableOpacity onPress={() => handleUpdateSource(src)}>
-                          <Text style={[styles.sourceAction, { color: colors.accent }]}>更新</Text>
+                customSources.map((src, idx) => {
+                  const st = sourceStatusMap[src.id];
+                  return (
+                  <View key={src.id || idx} style={[styles.sourceCard, { borderColor: colors.border, backgroundColor: colors.bgTertiary }]}>
+                    <View style={styles.sourceCardMain}>
+                      <CheckCircleIcon width={16} height={16} color={src.enabled !== false ? '#1abc9c' : colors.textMuted} />
+                      <View style={styles.sourceInfo}>
+                        <Text style={[styles.sourceName, { color: colors.textPrimary }]} numberOfLines={1}>{src.name}</Text>
+                        {!!(src.description || src.author) && (
+                          <Text style={[styles.sourceDesc, { color: colors.textMuted }]} numberOfLines={1}>{src.description || src.author}</Text>
+                        )}
+                      </View>
+                      <View style={styles.sourceActions}>
+                        <TouchableOpacity onPress={() => handleToggleCustomSource(src)}>
+                          <Text style={[styles.sourceAction, { color: src.enabled !== false ? colors.textMuted : colors.accent }]}>
+                            {src.enabled !== false ? '禁用' : '启用'}
+                          </Text>
                         </TouchableOpacity>
-                      ) : null}
-                      <TouchableOpacity onPress={() => handleDeleteSource(src)}>
-                        <Text style={[styles.sourceAction, { color: '#e74c3c' }]}>删除</Text>
-                      </TouchableOpacity>
+                        {src.origin_url ? (
+                          <TouchableOpacity onPress={() => handleUpdateSource(src)}>
+                            <Text style={[styles.sourceAction, { color: colors.accent }]}>更新</Text>
+                          </TouchableOpacity>
+                        ) : null}
+                        <TouchableOpacity onPress={() => handleDeleteSource(src)}>
+                          <Text style={[styles.sourceAction, { color: '#e74c3c' }]}>删除</Text>
+                        </TouchableOpacity>
+                      </View>
                     </View>
+                    {st && (
+                      <View style={[styles.connStrip, { borderTopColor: colors.border }]}>
+                        {st.state === 'testing' ? (
+                          <View style={[styles.connBadge, { backgroundColor: colors.border + '44' }]}>
+                            <Text style={[styles.connBadgeText, { color: colors.textMuted }]}>正在检测网易/酷我/酷狗/QQ...</Text>
+                          </View>
+                        ) : st.state === 'ok' && st.platforms && st.platforms.length > 0 ? (
+                          st.platforms.map((p) => (
+                            <View key={p.platform} style={[styles.connBadge, { backgroundColor: '#1abc9c1f' }]}>
+                              <Text style={[styles.connBadgeText, { color: '#1abc9c' }]}>
+                                ✓ {p.label} {p.latencyMs}ms
+                              </Text>
+                            </View>
+                          ))
+                        ) : (
+                          <View style={[styles.connBadge, { backgroundColor: '#e74c3c1f' }]}>
+                            <Text style={[styles.connBadgeText, { color: '#e74c3c' }]} numberOfLines={1}>
+                              ✕ {st.reason || '不可用'}
+                            </Text>
+                          </View>
+                        )}
+                      </View>
+                    )}
                   </View>
-                ))
+                  );
+                })
               )}
             </View>
 
@@ -880,8 +958,64 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     marginBottom: 6,
   },
+  sourceCard: {
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderWidth: 0.5,
+    borderRadius: 8,
+    marginBottom: 6,
+  },
+  sourceCardMain: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  connStrip: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 8,
+    paddingTop: 7,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
   sourceInfo: {
     flex: 1,
+  },
+  customSourceHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 12,
+    marginBottom: 8,
+  },
+  checkConnBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  checkConnText: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  sourceNameRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flexWrap: 'wrap',
+  },
+  connBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: 4,
+  },
+  connBadgeText: {
+    fontSize: 10,
+    fontWeight: '600',
   },
   sourceName: {
     fontSize: 14,

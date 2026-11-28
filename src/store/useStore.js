@@ -241,6 +241,7 @@ export async function initApp() {
 
   usePlayerStore.getState().setFavorites(favs);
   usePlayerStore.setState({ customPlaylists });
+  PlayerEngine.setCustomPlaylists(customPlaylists);
   const src = settings.currentSource || settings.searchSource || 'netease';
   const searchSrc = settings.searchSource || src;
   const playSrc = settings.playSource || (src.startsWith('lx:') ? src : 'official');
@@ -257,6 +258,7 @@ export async function initApp() {
   PlayerEngine.setCurrentSource(src);
   PlayerEngine.setPlayMode(settings.playMode || 'sequence');
   PlayerEngine.setAllowMixWithOthers(settings.allowMixWithOthers || false);
+  usePlayerStore.getState().refreshCustomSources();
 
   // 5.5 预初始化 LX 沙箱（如果播放音源是 LX）
   if (playSrc.startsWith('lx:')) {

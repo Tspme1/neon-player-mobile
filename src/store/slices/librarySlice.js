@@ -24,14 +24,20 @@ export const createLibrarySlice = (set, get) => ({
   localLibrary: [],
 
   setFavorites(favs) {
+    const prevFavs = get().favorites || [];
     set({ favorites: favs });
     PlayerEngine.setFavorites(favs);
     MediaSession.setFavoritesRef(favs);
     saveFavorites(favs);
+    // 漫游中新增收藏（顶部插入的新曲）触发漫游强正向反馈 (+3 权重 + 强种子)
+    if (favs && favs.length > prevFavs.length && favs[0]) {
+      PlayerEngine.notifyRoamFavorite(favs[0]);
+    }
   },
 
   setCustomPlaylists(playlists) {
     set({ customPlaylists: playlists });
+    PlayerEngine.setCustomPlaylists(playlists);
     saveCustomPlaylists(playlists);
   },
 
@@ -91,6 +97,7 @@ export const createLibrarySlice = (set, get) => ({
     const added = addTrackToPlaylistData(target, track);
     if (added) {
       set({ customPlaylists: list });
+      PlayerEngine.setCustomPlaylists(list);
       saveCustomPlaylists(list);
       get().setToast(`已添加到「${target.name}」`);
       return true;

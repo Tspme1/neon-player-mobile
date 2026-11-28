@@ -197,7 +197,7 @@ export function toggleFavorite(track, favorites) {
     favorites.splice(idx, 1);
   } else {
     const normalized = normalizeTrack(track);
-    favorites.push({
+    favorites.unshift({
       id: id,
       type: normalized.type,
       path: normalized.path || '',
@@ -483,7 +483,7 @@ export function addTrackToPlaylistData(playlist, track) {
 
   const normalized = normalizeTrack(track);
   const id = getFavoriteId(normalized);
-  playlist.tracks.push({
+  playlist.tracks.unshift({
     id: id,
     type: normalized.type,
     path: normalized.path || '',

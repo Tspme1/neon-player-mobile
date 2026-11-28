@@ -27,10 +27,15 @@ import {
   loadSettings,
   saveSettings,
   isFavorited,
-  loadRoamPrefs,
-  saveRoamPrefs,
-  clearRoamPrefs,
 } from './storage';
+import {
+  generateRoamBatch,
+  recordRoamHistory,
+  recordRoamCompleteOrLongListen,
+  recordRoamFavoriteBoost,
+  recordRoamSkipPenalty,
+  resetAllRoamPrefs,
+} from './roam-engine';
 import {
   getCachedFile,
   deleteCachedFile,
@@ -50,6 +55,8 @@ let suppressAudioError = false;
 let playlist = [];
 let currentIndex = -1;
 let queueSource = null;
+// "下一首播放"优先队列（顶部插入的待播曲目，按顶部顺序优先播放）
+let nextUpQueue = [];
 
 // 播放模式
 let playMode = 'sequence'; // sequence | shuffle | repeat-one
@@ -58,6 +65,10 @@ let playMode = 'sequence'; // sequence | shuffle | repeat-one
 let roamPlaylist = [];
 let roamIndex = -1;
 let isRoaming = false;
+let isLoadingMoreRoam = false;
+let roamTrackStartTime = 0;
+let roamLongListenRecorded = false;
+let roamCurrentTrack = null;
 
 // 播放状态
 let isPlaying = false;
@@ -78,8 +89,9 @@ let isRecoveringStalledStream = false; // 是否正在进行流停滞自动恢�
 // 当前在线歌曲信息
 let currentOnlineSong = null;
 
-// 收藏列表引用（由外部通过 setFavorites 设置）
+// 收藏列表与自建歌单引用（由外部通过 setFavorites / setCustomPlaylists 设置）
 let favorites = [];
+let customPlaylists = [];
 
 // 当前音源（由外部通过 setCurrentSource 设置）
 let currentSource = 'netease';
@@ -219,6 +231,11 @@ function setupPlaybackStatusUpdate() {
         if (status.isPlaying) {
           isInitialPlaybackStarted = true;
           bufferingStartTime = 0;
+          // 漫游模式真实完播/长听反馈：听满 30 秒记为正向偏好 (+1)
+          if ((isRoaming || queueSource === 'roam') && roamCurrentTrack && !roamLongListenRecorded && (status.positionMillis || 0) >= 30000) {
+            roamLongListenRecorded = true;
+            recordRoamCompleteOrLongListen(roamCurrentTrack);
+          }
         } else if (isBuffering) {
           if (bufferingStartTime === 0) {
             bufferingStartTime = Date.now();
@@ -325,10 +342,14 @@ function setupPlaybackStatusUpdate() {
               }
             }
           } else {
+            if ((isRoaming || queueSource === 'roam') && roamCurrentTrack && !roamLongListenRecorded) {
+              roamLongListenRecorded = true;
+              recordRoamCompleteOrLongListen(roamCurrentTrack);
+            }
             if (soundObject) {
               soundObject.setOnPlaybackStatusUpdate(null);
             }
-            playNext();
+            playNext(false);
           }
         }
       } else if (status.error) {
@@ -403,6 +424,7 @@ export function setQueue(source, sourceArray, startIndex = 0) {
   queueSource = source;
   playlist = sourceArray.map(t => normalizeTrack(t));
   currentIndex = startIndex;
+  nextUpQueue = [];
   if (isRoaming || source === 'roam') {
     roamPlaylist = [...playlist];
     roamIndex = currentIndex;
@@ -423,7 +445,7 @@ export function appendToQueue(source, tracks) {
 }
 
 /**
- * 插入到"下一首播放"并同步引擎内部队列状态（解决以往 UI 直接改 Store 导致引擎与 Store 状态撕裂的 Bug）
+ * 插入到"下一首播放"（当前正在播放曲目的正下方 currentIndex + 1）并同步引擎内部队列状态
  */
 export function insertNextInQueue(rawTrack) {
   if (!rawTrack) return { insertedIndex: -1, autoStarted: false };
@@ -434,6 +456,7 @@ export function insertNextInQueue(rawTrack) {
     queueSource = queueSource || (track.type === 'local' ? 'local' : 'online');
     playlist = [track];
     currentIndex = 0;
+    nextUpQueue = [];
     if (isRoaming) {
       roamPlaylist = [...playlist];
       roamIndex = 0;
@@ -461,6 +484,9 @@ export function insertNextInQueue(rawTrack) {
   playlist.splice(insertIdx, 0, track);
   if (isRoaming) roamPlaylist = [...playlist];
 
+  // 登记到优先待播队列，确保随机播放模式下也能准确先播这一首
+  nextUpQueue = [track, ...nextUpQueue.filter(t => !isSameTrack(t, track))];
+
   emit(EVENTS.PLAYBACK_QUEUE_CHANGE, { playlist: [...playlist], currentIndex, queueSource });
   schedulePreloadNextTrack();
   return { insertedIndex: insertIdx, autoStarted: false };
@@ -471,6 +497,10 @@ export function insertNextInQueue(rawTrack) {
  */
 export function removeFromQueue(index) {
   if (index < 0 || index >= playlist.length) return;
+  const removedTrack = playlist[index];
+  if (removedTrack && nextUpQueue.length > 0) {
+    nextUpQueue = nextUpQueue.filter(t => !isSameTrack(t, removedTrack));
+  }
   const wasCurrent = index === currentIndex;
   playlist.splice(index, 1);
 
@@ -709,9 +739,16 @@ function schedulePreloadNextTrack() {
     preloadTimer = null;
     try {
       if (!isPlaying || playlist.length <= 1) return;
-      if (playMode === 'repeat-one' || playMode === 'shuffle') return;
+      if (playMode === 'repeat-one') return;
 
-      const nextIndex = (currentIndex + 1) % playlist.length;
+      let nextIndex = -1;
+      if (nextUpQueue.length > 0) {
+        nextIndex = playlist.findIndex(t => isSameTrack(t, nextUpQueue[0]));
+      }
+      if (nextIndex < 0) {
+        if (playMode === 'shuffle') return;
+        nextIndex = (currentIndex + 1) % playlist.length;
+      }
       if (nextIndex < 0 || nextIndex >= playlist.length) return;
       const nextTrack = playlist[nextIndex];
       if (!nextTrack || nextTrack.type !== 'online') return;
@@ -757,6 +794,9 @@ export async function playTrack(index) {
   if (isRoaming && queueSource !== 'roam') stopRoam();
 
   const track = playlist[index];
+  if (track && nextUpQueue.length > 0) {
+    nextUpQueue = nextUpQueue.filter(t => !isSameTrack(t, track));
+  }
   currentIndex = index;
   if (isRoaming) roamIndex = index;
   logger.info('PlayerEngine', 'playTrack start', { index, title: track?.title, artist: track?.artist, type: track?.type });
@@ -1086,9 +1126,13 @@ export async function playOnlineSong(song, queueIndex = -1) {
     isPlaying = true;
     currentOnlineSong = { id: songId, name: song.name, artist: song.artist };
 
-    // 记录漫游偏好（如果当前是漫游模式）
+    // 漫游模式：记录播放历史与起播时间（听满 30s 记正向反馈，10s 内手动秒切记负向惩罚），并检测是否触发无限续流
     if (queueSource === 'roam' || isRoaming) {
-      recordRoamPref(song);
+      roamCurrentTrack = song;
+      roamTrackStartTime = Date.now();
+      roamLongListenRecorded = false;
+      recordRoamHistory(song);
+      maybeLoadMoreRoamSongs();
     }
 
     emit(EVENTS.PLAYBACK_TRACK_CHANGE, { track: song, index: targetIndex, isPlaying: true, isRoaming: isRoaming || queueSource === 'roam' });
@@ -1131,9 +1175,34 @@ export async function playPrevious() {
   await playTrack(prev);
 }
 
-export async function playNext() {
+export async function playNext(isManualSkip = true) {
   userPaused = false;
   if (playlist.length === 0) return;
+
+  // 漫游模式秒切负反馈：起播后 10 秒内手动切歌 → 歌手降权 -1 并加入近期不推荐池
+  if (
+    isManualSkip &&
+    (isRoaming || queueSource === 'roam') &&
+    roamCurrentTrack &&
+    !roamLongListenRecorded &&
+    roamTrackStartTime > 0 &&
+    (Date.now() - roamTrackStartTime) < 10000 &&
+    position < 10000
+  ) {
+    recordRoamSkipPenalty(roamCurrentTrack);
+    roamCurrentTrack = null;
+  }
+
+  // 优先消费通过"下一首播放"插入到列表顶部的待播曲目
+  while (nextUpQueue.length > 0) {
+    const nextTrack = nextUpQueue.shift();
+    const queuedIdx = playlist.findIndex(t => isSameTrack(t, nextTrack));
+    if (queuedIdx >= 0 && queuedIdx !== currentIndex) {
+      await playTrack(queuedIdx);
+      return;
+    }
+  }
+
   let next;
   if (playMode === 'shuffle') {
     do {
@@ -1143,7 +1212,7 @@ export async function playNext() {
     next = currentIndex + 1;
     if (next >= playlist.length) {
       if (queueSource === 'roam' || isRoaming) {
-        // 漫游播完一轮，自动拉取新一轮漫游歌曲
+        // 若后台续流尚未完成，主动拉取新一轮漫游歌曲
         await startRoam();
         return;
       }
@@ -1181,61 +1250,76 @@ export function setPlayMode(mode) {
 }
 
 // =====================================================================
-// 公开 API — 漫游模式
+// 公开 API — 智能私人漫游 2.0
 // =====================================================================
 
 export async function startRoam() {
-  showToast('加载漫游歌曲...');
-  const rawSongs = await neteaseShuffleSongs();
-  if (!rawSongs || rawSongs.length === 0) {
-    showToast('无法获取漫游歌曲,请稍后重试');
-    return;
-  }
-
-  // 标准化歌曲对象字段
-  const songs = rawSongs.map(s => ({
-    ...s,
-    songId: s.id,
-    _platform: 'netease',
-    _src: 'netease',
-    type: 'online',
-  }));
-
-  // 根据偏好排序漫游歌曲
+  showToast('正在根据你的听歌口味生成漫游...');
+  isLoadingMoreRoam = true;
   try {
-    const prefs = await loadRoamPrefs();
-    if (prefs.artists && Object.keys(prefs.artists).length > 0) {
-      // 根据歌手偏好打分排序
-      const artistScores = prefs.artists;
-      songs.sort((a, b) => {
-        const aScore = artistScores[a.artist] || 0;
-        const bScore = artistScores[b.artist] || 0;
-        return bScore - aScore;
-      });
-      // 取前 30 首混合打乱（保持偏好但增加多样性）
-      const top = songs.slice(0, 30);
-      const rest = songs.slice(30);
-      // shuffle top half
-      for (let i = top.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [top[i], top[j]] = [top[j], top[i]];
-      }
-      roamPlaylist = [...top, ...rest];
-    } else {
-      roamPlaylist = songs;
+    const songs = await generateRoamBatch({
+      favorites,
+      customPlaylists,
+      existingTracks: [],
+      batchSize: 25,
+    });
+    if (!songs || songs.length === 0) {
+      showToast('无法获取漫游歌曲，请稍后重试');
+      return;
     }
-  } catch {
-    roamPlaylist = songs;
-  }
 
-  isRoaming = true;
-  roamIndex = 0;
-  setQueue('roam', roamPlaylist, 0);
-  await playTrack(0);
+    roamPlaylist = songs;
+    isRoaming = true;
+    roamIndex = 0;
+    roamCurrentTrack = null;
+    roamTrackStartTime = 0;
+    roamLongListenRecorded = false;
+    setQueue('roam', roamPlaylist, 0);
+    await playTrack(0);
+  } catch (e) {
+    logger.error('PlayerEngine', 'startRoam error', e);
+    showToast('启动漫游失败，请稍后重试');
+  } finally {
+    isLoadingMoreRoam = false;
+  }
+}
+
+/**
+ * 无感无限续流：当漫游列表剩余 <= 3 首时，后台静默拉取下一批相似歌曲并追加到队尾
+ */
+async function maybeLoadMoreRoamSongs() {
+  if (isLoadingMoreRoam || (!isRoaming && queueSource !== 'roam')) return;
+  const remaining = playlist.length - 1 - currentIndex;
+  if (remaining > 3) return;
+
+  isLoadingMoreRoam = true;
+  logger.info('PlayerEngine', `Roam infinite stream triggered (remaining=${remaining})`);
+  try {
+    const moreSongs = await generateRoamBatch({
+      favorites,
+      customPlaylists,
+      existingTracks: playlist,
+      batchSize: 20,
+    });
+    if (moreSongs && moreSongs.length > 0 && (isRoaming || queueSource === 'roam')) {
+      playlist = [...playlist, ...moreSongs];
+      roamPlaylist = [...playlist];
+      emit(EVENTS.PLAYBACK_QUEUE_CHANGE, { playlist: [...playlist], currentIndex, queueSource: 'roam' });
+      logger.info('PlayerEngine', `Roam infinite stream appended ${moreSongs.length} songs (total=${playlist.length})`);
+    }
+  } catch (e) {
+    logger.warn('PlayerEngine', 'Roam infinite stream error', e?.message);
+  } finally {
+    isLoadingMoreRoam = false;
+  }
 }
 
 export function stopRoam() {
   isRoaming = false;
+  isLoadingMoreRoam = false;
+  roamCurrentTrack = null;
+  roamTrackStartTime = 0;
+  roamLongListenRecorded = false;
   if (queueSource === 'roam') {
     queueSource = null;
     playlist = [];
@@ -1251,27 +1335,13 @@ export function stopRoam() {
 }
 
 export async function resetRoamPrefs() {
-  await clearRoamPrefs();
-  showToast('漫游偏好已重置');
+  await resetAllRoamPrefs();
+  showToast('漫游偏好与历史记录已重置');
 }
 
-async function recordRoamPref(song) {
-  try {
-    const prefs = await loadRoamPrefs();
-    // 记录歌手播放次数
-    if (song.artist) {
-      prefs.artists[song.artist] = (prefs.artists[song.artist] || 0) + 1;
-    }
-    prefs.playCount = (prefs.playCount || 0) + 1;
-    // 限制偏好大小
-    const artistEntries = Object.entries(prefs.artists);
-    if (artistEntries.length > 200) {
-      artistEntries.sort((a, b) => b[1] - a[1]);
-      prefs.artists = Object.fromEntries(artistEntries.slice(0, 100));
-    }
-    await saveRoamPrefs(prefs);
-  } catch (e) {
-    // silent fail
+export function notifyRoamFavorite(track) {
+  if ((isRoaming || queueSource === 'roam') && track) {
+    recordRoamFavoriteBoost(track);
   }
 }
 
@@ -1350,10 +1420,17 @@ export function getCurrentOnlineSong() {
 // =====================================================================
 
 /**
- * 设置收藏列表引用（用于通知栏更新喜欢状态）
+ * 设置收藏列表引用（用于通知栏更新喜欢状态与漫游种子提取）
  */
 export function setFavorites(favs) {
-  favorites = favs;
+  favorites = favs || [];
+}
+
+/**
+ * 设置自建歌单引用（用于漫游种子提取）
+ */
+export function setCustomPlaylists(playlists) {
+  customPlaylists = playlists || [];
 }
 
 /**
@@ -1458,6 +1535,8 @@ export default {
   cleanup,
   initPlayerEngine,
   setFavorites,
+  setCustomPlaylists,
+  notifyRoamFavorite,
   setCurrentSource,
   setToastCallback,
   getPlaylist,

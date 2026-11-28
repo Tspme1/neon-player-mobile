@@ -263,11 +263,16 @@ export default function DiscoverScreen() {
         <View style={{ flex: 1 }}>
           <View style={[styles.roamHeader, { borderColor: colors.border }]}>
             <Text style={[styles.roamTitle, { color: colors.textPrimary }]}>
-              漫游播放中 ({roamPlaylist.length}首)
+              智能漫游中 ({roamPlaylist.length}首)
             </Text>
-            <TouchableOpacity onPress={stopRoam} style={[styles.stopBtn, { backgroundColor: colors.accent }]}>
-              <Text style={styles.stopBtnText}>停止漫游</Text>
-            </TouchableOpacity>
+            <View style={{ flexDirection: 'row', gap: 8 }}>
+              <TouchableOpacity onPress={startRoam} style={[styles.stopBtn, { backgroundColor: colors.bgTertiary, borderWidth: 1, borderColor: colors.border }]}>
+                <Text style={[styles.stopBtnText, { color: colors.textPrimary }]}>换一批</Text>
+              </TouchableOpacity>
+              <TouchableOpacity onPress={stopRoam} style={[styles.stopBtn, { backgroundColor: colors.accent }]}>
+                <Text style={styles.stopBtnText}>停止漫游</Text>
+              </TouchableOpacity>
+            </View>
           </View>
           <FlatList
             data={roamPlaylist}
@@ -302,9 +307,9 @@ export default function DiscoverScreen() {
     return (
       <View style={styles.roamHero}>
         <CompassIcon width={80} height={80} color={colors.accent} />
-        <Text style={[styles.roamHeroTitle, { color: colors.textPrimary }]}>随机漫游</Text>
-        <Text style={[styles.roamHeroHint, { color: colors.textMuted }]}>
-          从多个榜单随机抽取歌曲，发现新音乐
+        <Text style={[styles.roamHeroTitle, { color: colors.textPrimary }]}>智能私人漫游</Text>
+        <Text style={[styles.roamHeroHint, { color: colors.textMuted, textAlign: 'center', paddingHorizontal: 28 }]}>
+          基于你的喜欢、歌单与听歌习惯相似推荐，自动去重、无限续流
         </Text>
         <TouchableOpacity
           style={[styles.roamStartBtn, { backgroundColor: colors.accent }]}
